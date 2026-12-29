@@ -1,49 +1,35 @@
-import os
-import cv2
-import time
-import io
-import uuid
-import base64
-import threading
-import html
-import json
-import traceback
-import sqlite3
-import urllib.request
-import pyotp
-import qrcode
-from datetime import datetime, timedelta
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_file
+import sqlite3, cv2, os, time, io, uuid, pyotp, qrcode, base64, threading, html, json, traceback
+import urllib.request
+from datetime import datetime, timedelta
 from werkzeug.security import generate_password_hash, check_password_hash
 from cryptography.fernet import Fernet, InvalidToken
-
-# .env file load karo (agar exist karti hai)
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 from alerts import send_email_alert
 from vault_core import encrypt_data, decrypt_data, cipher
 import shamir
+from init_db import setup_db
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", "CHANGE_ME_DEV_ONLY_SECRET_KEY")
+app.secret_key = "super_secret_vault_key_123"
 app.permanent_session_lifetime = timedelta(minutes=15)
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
 
 UNLOCKED_TEAM_VAULTS = {}
 THRESHOLD_UNLOCK_MINUTES = 15
-PANIC_ALERT_EMAIL = os.environ.get("PANIC_EMAIL", "")
+PANIC_ALERT_EMAIL = os.environ.get("PANIC_EMAIL", "dhondepawan54@gmail.com")
 DB_PATH = "sensitive_vault.db"
+
+# ✅ Auto DB setup / migration on startup (Clone-and-Run support)
+try:
+    setup_db()
+except Exception as e:
+    print(f"⚠️ [DB INIT WARNING] {e}")
 
 
 def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
@@ -305,19 +291,13 @@ def capture_panic_photo():
         return None
 
 
-def trigger_panic_background(username, vault_name, reason="Panic triggered!",
-                             client_ip=None, user_agent=None, alert_email=None):
+def trigger_panic_background(username, vault_name, reason="Panic triggered!", client_ip=None, user_agent=None, alert_email=None):
     target_email = (alert_email or "").strip() or PANIC_ALERT_EMAIL
-    if not target_email:
-        print("❌ [PANIC] No alert email configured (panic_email / PANIC_EMAIL env).")
-        print("   Dashboard me panic_email set karein ya .env me PANIC_EMAIL daalein.")
-        return
     print(f"🚨 [PANIC] Triggered for {username}. Sending alert to: {target_email}")
 
     def worker():
         try:
             photo_path = capture_panic_photo()
-            print(f"📸 [PANIC] Photo path: {photo_path}")
             loc = get_ip_geolocation(client_ip)
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -344,8 +324,7 @@ def trigger_panic_background(username, vault_name, reason="Panic triggered!",
                 f"User-Agent: {user_agent or 'Unknown'}\n\n"
                 f"Webcam Photo Attached: {'Yes' if photo_path else 'No / Camera unavailable'}\n"
             )
-            ok, msg = send_email_alert(target_email, "🚨 PANIC ALERT — Decoy Vault Opened!", body, photo_path)
-            print(f"📧 [PANIC EMAIL RESULT] ok={ok}, msg={msg}")
+            send_email_alert(target_email, "🚨 PANIC ALERT — Decoy Vault Opened!", body, photo_path)
         except Exception as e:
             print(f"❌ [PANIC WORKER ERROR] {e}")
             traceback.print_exc()
@@ -377,23 +356,12 @@ def ensure_decoy_vault(real_user_id, real_vault_name, conn=None):
     decoy_id = cursor.lastrowid
 
     fake_records = [
-        ("Netflix", "Password", {
-            "version": 1, "type": "Password", "title": "Netflix",
-            "username": "family@example.com", "password": "netflix2026",
-            "url": "https://netflix.com"
-        }),
-        ("Amazon", "Password", {
-            "version": 1, "type": "Password", "title": "Amazon",
-            "username": "shopping@example.com", "password": "shop@12345",
-            "url": "https://amazon.in"
-        }),
-        ("Home WiFi", "Secure Note", {
-            "version": 1, "type": "Secure Note", "title": "Home WiFi",
-            "content": "WiFi SSID: Home_5G\nPassword: welcomehome123"
-        })
+        ("Netflix", "Password", "URL: https://netflix.com\nUser: family@example.com\nPass: netflix2026"),
+        ("Amazon", "Password", "URL: https://amazon.in\nUser: shopping@example.com\nPass: shop@12345"),
+        ("Home WiFi", "Secure Note", "WiFi SSID: Home_5G\nPassword: welcomehome123")
     ]
-    for svc, cat, rec in fake_records:
-        enc = encrypt_data(json.dumps(rec, ensure_ascii=False))
+    for svc, cat, raw in fake_records:
+        enc = encrypt_data(raw)
         cursor.execute(
             "INSERT INTO secrets (vault_id, service_name, category, encrypted_data, created_by) VALUES (?, ?, ?, ?, ?)",
             (decoy_id, svc, cat, enc, real_vault_name)
@@ -414,7 +382,6 @@ def index():
 
 @app.route('/search')
 def normal_search():
-    q = (request.args.get('q') or '').strip()
     return redirect(url_for('dashboard'))
 
 
@@ -423,16 +390,13 @@ def register():
     if request.method == 'POST':
         vault_name = request.form['vault_name'].strip()
         username = request.form['username'].strip()
-        raw_password = request.form['password']
+        password = generate_password_hash(request.form['password'])
         panic_email = request.form.get('panic_email', '').strip()
         panic_password = request.form.get('panic_password', '').strip()
 
-        if len(raw_password) < 6:
-            return render_template('register.html', error="❌ Password must be at least 6 characters.")
         if panic_password and len(panic_password) < 4:
             return render_template('register.html', error="❌ Panic Password must be at least 4 characters.")
 
-        password = generate_password_hash(raw_password)
         panic_hash = generate_password_hash(panic_password) if panic_password else None
 
         conn = get_db()
@@ -444,12 +408,16 @@ def register():
                 (vault_name, username, password, panic_email or None, panic_hash)
             )
             user_id = cursor.lastrowid
+
             if panic_hash:
                 ensure_decoy_vault(user_id, vault_name, conn=conn)
+
             conn.commit()
             return redirect(url_for('login'))
         except sqlite3.IntegrityError:
             return render_template('register.html', error="❌ Username exists. Try another one.")
+        except sqlite3.OperationalError as e:
+            return render_template('register.html', error=f"⚠️ Database error: {e}. Please run init_db.py or restart app.")
         finally:
             conn.close()
     return render_template('register.html')
@@ -479,11 +447,14 @@ def login():
              panic_password_hash, panic_email, shared_vault_id) = user
 
             if lockout_until:
-                lockout_time = datetime.strptime(lockout_until, '%Y-%m-%d %H:%M:%S.%f')
-                if datetime.now() < lockout_time:
-                    time_left = (lockout_time - datetime.now()).seconds // 60 + 1
-                    conn.close()
-                    return render_template('login.html', error=f"🚨 Account Locked! Try again in {time_left} minutes.")
+                try:
+                    lockout_time = datetime.strptime(lockout_until, '%Y-%m-%d %H:%M:%S.%f')
+                    if datetime.now() < lockout_time:
+                        time_left = (lockout_time - datetime.now()).seconds // 60 + 1
+                        conn.close()
+                        return render_template('login.html', error=f"🚨 Account Locked! Try again in {time_left} minutes.")
+                except Exception:
+                    pass
 
             if check_password_hash(pwd_hash, password):
                 cursor.execute("UPDATE vaults SET failed_attempts=0, lockout_until=NULL WHERE id=?", (user_id,))
@@ -491,11 +462,14 @@ def login():
 
                 if is_2fa == 1:
                     if totp_lockout_until:
-                        totp_lock_time = datetime.strptime(totp_lockout_until, '%Y-%m-%d %H:%M:%S.%f')
-                        if datetime.now() < totp_lock_time:
-                            time_left = (totp_lock_time - datetime.now()).seconds // 60 + 1
-                            conn.close()
-                            return render_template('login.html', error=f"🚨 2FA Locked due to wrong attempts! Try again in {time_left} minutes.")
+                        try:
+                            totp_lock_time = datetime.strptime(totp_lockout_until, '%Y-%m-%d %H:%M:%S.%f')
+                            if datetime.now() < totp_lock_time:
+                                time_left = (totp_lock_time - datetime.now()).seconds // 60 + 1
+                                conn.close()
+                                return render_template('login.html', error=f"🚨 2FA Locked due to wrong attempts! Try again in {time_left} minutes.")
+                        except Exception:
+                            pass
                     session['pre_2fa_id'] = user_id
                     conn.close()
                     return redirect(url_for('verify_2fa'))
@@ -620,12 +594,11 @@ def panic_beacon():
             f"{loc_extra}"
             f"{dev_info}"
         )
-        if target_email:
-            threading.Thread(
-                target=send_email_alert,
-                args=(target_email, "📍 PANIC ALERT — Location & Device Beacon", body, None),
-                daemon=True
-            ).start()
+        threading.Thread(
+            target=send_email_alert,
+            args=(target_email, "📍 PANIC ALERT — Location & Device Beacon", body, None),
+            daemon=True
+        ).start()
 
         if real_uid:
             c = get_db()
@@ -638,6 +611,7 @@ def panic_beacon():
             )
             c.commit()
             c.close()
+
     except Exception:
         pass
 
@@ -646,8 +620,6 @@ def panic_beacon():
 
 @app.route('/logout')
 def logout():
-    for vid in list(UNLOCKED_TEAM_VAULTS.keys()):
-        lock_team_vault(vid)
     session.clear()
     return redirect(url_for('login'))
 
@@ -675,11 +647,14 @@ def verify_2fa():
     secret, vault_name, is_master, totp_failed, totp_lockout, shared_vault_id = user
 
     if totp_lockout:
-        lockout_time = datetime.strptime(totp_lockout, '%Y-%m-%d %H:%M:%S.%f')
-        if datetime.now() < lockout_time:
-            time_left = (lockout_time - datetime.now()).seconds // 60 + 1
-            conn.close()
-            return render_template('verify_2fa.html', error=f"🚨 Too many wrong 2FA attempts! Locked for {time_left} minutes.")
+        try:
+            lockout_time = datetime.strptime(totp_lockout, '%Y-%m-%d %H:%M:%S.%f')
+            if datetime.now() < lockout_time:
+                time_left = (lockout_time - datetime.now()).seconds // 60 + 1
+                conn.close()
+                return render_template('verify_2fa.html', error=f"🚨 Too many wrong 2FA attempts! Locked for {time_left} minutes.")
+        except Exception:
+            pass
 
     if request.method == 'POST':
         code = request.form['totp_code'].strip()
@@ -859,6 +834,7 @@ def reset_2fa(user_id):
     return redirect(url_for('view_user', user_id=user_id))
 
 
+# 🚀 TEAM SHARING ROUTES
 @app.route('/generate_invite', methods=['POST'])
 def generate_invite():
     if 'vault_id' not in session or session.get('is_panic_session'):
@@ -957,7 +933,10 @@ def join_team():
         return redirect(url_for('login'))
     invite_input = request.form['invite_code'].strip()
 
-    token = invite_input.split('/')[-1] if '/' in invite_input else invite_input
+    if '/' in invite_input:
+        token = invite_input.split('/')[-1]
+    else:
+        token = invite_input
 
     conn = get_db()
     cursor = conn.cursor()
@@ -1059,6 +1038,7 @@ def remove_member(member_id):
     return redirect(url_for('dashboard'))
 
 
+# 🔐 (5,7) THRESHOLD SECRET SHARING ROUTES
 @app.route('/enable_threshold', methods=['POST'])
 def enable_threshold():
     if 'vault_id' not in session or session.get('is_panic_session'):
@@ -1391,6 +1371,7 @@ def dashboard():
     trow = cursor.fetchone()
     owned_team_id = trow[0] if trow else None
 
+    # Legacy migration check
     if not is_panic_session and not session.get('is_master') and not joined_team_id and not owned_team_id:
         cursor.execute("SELECT threshold_enabled FROM vaults WHERE id=?", (session['vault_id'],))
         tr = cursor.fetchone()
@@ -1597,27 +1578,11 @@ def add_secret():
 
     v_cipher = get_vault_cipher_for_id(active_vault_id)
     if v_cipher is None:
-        return "<script>alert('🔒 Team Vault is locked by (5,7) Threshold!'); window.location.href='/dashboard';</script>"
+        return "<script>alert('🔒 Team Vault is locked by (5,7) Threshold! Switch to Personal Vault or submit 5 shares.'); window.location.href='/dashboard';</script>"
 
-    service = request.form['service_name'].strip()
-    category = request.form['category'].strip()
-    raw_secret = request.form['secret'].strip()
-
-    try:
-        parsed = json.loads(raw_secret)
-        if isinstance(parsed, dict):
-            record = parsed
-        else:
-            record = {"raw": raw_secret}
-    except Exception:
-        record = {"raw": raw_secret}
-
-    record.setdefault("version", 1)
-    record.setdefault("type", category)
-    record.setdefault("title", service)
-    record["created_at"] = datetime.utcnow().isoformat() + "Z"
-
-    encrypted_data = v_cipher.encrypt(json.dumps(record, ensure_ascii=False).encode()).decode()
+    service = request.form['service_name']
+    category = request.form['category']
+    encrypted_data = v_cipher.encrypt(request.form['secret'].strip().encode()).decode()
     created_by = session.get('vault_name', 'Unknown')
 
     conn = get_db()
@@ -1635,17 +1600,6 @@ def add_secret():
     conn.commit()
     conn.close()
     return redirect(url_for('dashboard'))
-
-
-def _decrypt_secret_payload(enc_data, v_cipher):
-    plain = v_cipher.decrypt(enc_data.encode()).decode()
-    try:
-        rec = json.loads(plain)
-        if not isinstance(rec, dict):
-            rec = {"raw": plain}
-    except Exception:
-        rec = {"raw": plain}
-    return rec, plain
 
 
 @app.route('/get_secret/<int:secret_id>')
@@ -1671,6 +1625,7 @@ def get_secret(secret_id):
             return jsonify({"error": "Not found"}), 404
         target_vault_id = active_vault_id
         enc_data = row[0]
+
     conn.close()
 
     v_cipher = get_vault_cipher_for_id(target_vault_id)
@@ -1678,21 +1633,19 @@ def get_secret(secret_id):
         return jsonify({"error": "🔒 Vault locked by (5,7) Threshold. 5 guardian shares required."}), 423
 
     try:
-        record, plain = _decrypt_secret_payload(enc_data, v_cipher)
+        plain = v_cipher.decrypt(enc_data.encode()).decode()
+        return jsonify({"secret": plain})
     except InvalidToken:
-        return jsonify({"error": "Decryption failed. Vault key mismatch."}), 500
-
-    if "raw" in record and isinstance(record["raw"], str):
-        raw = record["raw"]
-        parsed_fields = {}
-        for line in raw.splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                parsed_fields[k.strip()] = v.strip()
-        if parsed_fields:
-            record["parsed"] = parsed_fields
-
-    return jsonify({"secret": plain, "record": record})
+        try:
+            plain = cipher.decrypt(enc_data.encode()).decode()
+            new_enc = v_cipher.encrypt(plain.encode()).decode()
+            c2 = get_db()
+            c2.execute("UPDATE secrets SET encrypted_data=? WHERE id=?", (new_enc, secret_id))
+            c2.commit()
+            c2.close()
+            return jsonify({"secret": plain})
+        except Exception:
+            return jsonify({"error": "Decryption failed."}), 500
 
 
 @app.route('/get_totp/<int:secret_id>')
@@ -1722,26 +1675,20 @@ def get_totp(secret_id):
 
     v_cipher = get_vault_cipher_for_id(target_vault_id)
     if v_cipher is None:
-        return jsonify({"error": "🔒 Vault locked"}), 423
+        return jsonify({"error": "🔒 Vault locked by (5,7) Threshold. 5 guardian shares required."}), 423
 
     try:
-        record, plain = _decrypt_secret_payload(enc_data, v_cipher)
-        secret_key = record.get("secret", "")
-        if not secret_key:
-            for line in plain.splitlines():
-                low = line.lower()
-                if low.startswith("secret key:") or low.startswith("secret:"):
-                    secret_key = line.split(":", 1)[1].strip()
-                    break
-        if not secret_key:
-            secret_key = plain.strip()
+        try:
+            secret_key = v_cipher.decrypt(enc_data.encode()).decode().strip()
+        except InvalidToken:
+            secret_key = cipher.decrypt(enc_data.encode()).decode().strip()
 
         if secret_key.startswith('otpauth://'):
             totp = pyotp.parse_uri(secret_key)
         else:
             totp = pyotp.TOTP(secret_key)
         return jsonify({"code": totp.now()})
-    except Exception:
+    except:
         return jsonify({"error": "Invalid Key format."}), 400
 
 
@@ -1782,19 +1729,11 @@ def create_burn(secret_id):
 def view_burn(link_hash):
     conn = get_db()
     cursor = conn.cursor()
-
-    cursor.execute("UPDATE burn_links SET is_used=1 WHERE link_hash=? AND is_used=0", (link_hash,))
-    if cursor.rowcount == 0:
-        conn.commit()
+    cursor.execute("SELECT secret_id, is_used FROM burn_links WHERE link_hash=?", (link_hash,))
+    link = cursor.fetchone()
+    if not link or link[1] == 1:
         conn.close()
         return "<h2 style='color:red; text-align:center; margin-top:50px;'>❌ This link is invalid or has already been destroyed!</h2>"
-    conn.commit()
-
-    cursor.execute("SELECT secret_id FROM burn_links WHERE link_hash=?", (link_hash,))
-    link = cursor.fetchone()
-    if not link:
-        conn.close()
-        return "Secret not found."
 
     cursor.execute("SELECT vault_id, encrypted_data FROM secrets WHERE id=?", (link[0],))
     secret = cursor.fetchone()
@@ -1803,27 +1742,25 @@ def view_burn(link_hash):
         return "Secret not found."
 
     target_vault_id, enc_data = secret
-    conn.close()
-
     v_cipher = get_vault_cipher_for_id(target_vault_id)
     if v_cipher is None:
-        return "<h2 style='color:orange; text-align:center; margin-top:50px;'>🔒 Team Vault locked by Threshold.</h2>"
+        conn.close()
+        return "<h2 style='color:orange; text-align:center; margin-top:50px;'>🔒 Team Vault is locked by (5,7) Threshold. 5 guardian shares required to view.</h2>"
+
+    cursor.execute("UPDATE burn_links SET is_used=1 WHERE link_hash=?", (link_hash,))
+    conn.commit()
+    conn.close()
 
     try:
-        record, plain = _decrypt_secret_payload(enc_data, v_cipher)
+        decrypted = v_cipher.decrypt(enc_data.encode()).decode()
     except InvalidToken:
-        return "<h2 style='color:red; text-align:center; margin-top:50px;'>❌ Decryption failed.</h2>"
+        decrypted = cipher.decrypt(enc_data.encode()).decode()
 
-    if "raw" in record and len(record) <= 3:
-        display = record.get("raw", plain)
-    else:
-        display = json.dumps(record, indent=2, ensure_ascii=False)
-
-    safe_display = html.escape(display)
+    safe_decrypted = html.escape(decrypted)
     return (
         f"<div style='font-family:monospace; padding:50px; background:#111; color:#0f0; min-height:100vh;'>"
         f"<h2>🔐 BURN AFTER READ SECRET</h2><br>"
-        f"<pre style='font-size:16px; background:#000; padding:20px; border:1px solid #0f0; white-space:pre-wrap;'>{safe_display}</pre>"
+        f"<pre style='font-size:24px; background:#000; padding:20px; border:1px solid #0f0;'>{safe_decrypted}</pre>"
         f"<br><p style='color:red;'>Data successfully destroyed from servers.</p></div>"
     )
 
@@ -1836,7 +1773,7 @@ def upload_file():
 
     v_cipher = get_vault_cipher_for_id(active_vault_id)
     if v_cipher is None:
-        return "<script>alert('🔒 Team Vault is locked.'); window.location.href='/dashboard';</script>"
+        return "<script>alert('🔒 Team Vault is locked by (5,7) Threshold! Switch to Personal Vault or submit 5 shares.'); window.location.href='/dashboard';</script>"
 
     file = request.files['file']
     if file.filename == '':
@@ -1889,12 +1826,20 @@ def download_file(file_id):
 
     v_cipher = get_vault_cipher_for_id(target_vault_id)
     if v_cipher is None:
-        return "<h2 style='color:orange; text-align:center; margin-top:50px;'>🔒 Team Vault locked by Threshold.</h2>"
+        return "<h2 style='color:orange; text-align:center; margin-top:50px;'>🔒 Team Vault is locked by (5,7) Threshold. 5 guardian shares required.</h2>"
 
     try:
         raw = v_cipher.decrypt(enc_blob)
     except InvalidToken:
-        return "<h2 style='color:red; text-align:center; margin-top:50px;'>❌ Decryption failed.</h2>"
+        raw = cipher.decrypt(enc_blob)
+        try:
+            new_blob = v_cipher.encrypt(raw)
+            c2 = get_db()
+            c2.execute("UPDATE files SET encrypted_data=? WHERE id=?", (new_blob, file_id))
+            c2.commit()
+            c2.close()
+        except Exception:
+            pass
 
     return send_file(io.BytesIO(raw), download_name=filename, as_attachment=True)
 
@@ -1907,7 +1852,7 @@ def audit():
 
     v_cipher = get_vault_cipher_for_id(active_vault_id)
     if v_cipher is None:
-        return "<script>alert('🔒 Team Vault is locked!'); window.location.href='/dashboard';</script>"
+        return "<script>alert('🔒 Team Vault is locked by (5,7) Threshold!'); window.location.href='/dashboard';</script>"
 
     conn = get_db()
     cursor = conn.cursor()
@@ -1921,22 +1866,23 @@ def audit():
     for sec in secrets:
         if sec[1] == 'Password':
             try:
-                record, plain = _decrypt_secret_payload(sec[2], v_cipher)
-                pw_only = record.get("password", "")
-                if not pw_only and "raw" in record:
-                    for line in record["raw"].splitlines():
-                        low = line.lower()
-                        if low.startswith("pass:") or low.startswith("password:"):
-                            pw_only = line.split(":", 1)[1].strip()
-                            break
-                if pw_only:
-                    decrypted_passwords.append(pw_only)
-                    total += 1
-                    if len(pw_only) < 8:
-                        weak += 1
-                    else:
-                        strong += 1
-            except Exception:
+                try:
+                    pwd = v_cipher.decrypt(sec[2].encode()).decode()
+                except InvalidToken:
+                    pwd = cipher.decrypt(sec[2].encode()).decode()
+
+                pw_only = pwd
+                for line in pwd.splitlines():
+                    if line.startswith("Pass:"):
+                        pw_only = line.split("Pass:", 1)[1].strip()
+                        break
+                decrypted_passwords.append(pw_only)
+                total += 1
+                if len(pw_only) < 8:
+                    weak += 1
+                else:
+                    strong += 1
+            except:
                 pass
 
     for pwd in decrypted_passwords:
@@ -1986,7 +1932,6 @@ def delete_user(user_id):
     team_rows = cursor.fetchall()
     for (tid,) in team_rows:
         cursor.execute("UPDATE vaults SET shared_vault_id=NULL WHERE shared_vault_id=?", (tid,))
-        cursor.execute("DELETE FROM burn_links WHERE secret_id IN (SELECT id FROM secrets WHERE vault_id=?)", (tid,))
         cursor.execute("DELETE FROM secrets WHERE vault_id=?", (tid,))
         cursor.execute("DELETE FROM files WHERE vault_id=?", (tid,))
         cursor.execute("DELETE FROM audit_logs WHERE vault_id=?", (tid,))
@@ -1995,7 +1940,6 @@ def delete_user(user_id):
         cursor.execute("DELETE FROM vaults WHERE id=?", (tid,))
 
     cursor.execute("DELETE FROM invites WHERE owner_id=?", (user_id,))
-    cursor.execute("DELETE FROM burn_links WHERE secret_id IN (SELECT id FROM secrets WHERE vault_id=?)", (user_id,))
     cursor.execute("DELETE FROM secrets WHERE vault_id=?", (user_id,))
     cursor.execute("DELETE FROM files WHERE vault_id=?", (user_id,))
     cursor.execute("DELETE FROM audit_logs WHERE vault_id=?", (user_id,))
@@ -2012,9 +1956,6 @@ def secret_vault():
 
 @app.route('/panic', methods=['POST'])
 def panic_mode():
-    if 'vault_id' not in session:
-        return redirect(url_for('login'))
-
     conn = get_db()
     row = conn.execute("SELECT panic_email FROM vaults WHERE id=?", (session.get('vault_id'),)).fetchone()
     conn.close()
