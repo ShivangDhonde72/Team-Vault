@@ -1,4 +1,4 @@
-# 🔐 Aegis Vault
+# 🔐 Team-Vault
 
 > **A high-tech, self-hosted encrypted password manager with Panic Mode (Duress), (5,7) Shamir Threshold Recovery, Team Vaults, and 2FA.**
 
