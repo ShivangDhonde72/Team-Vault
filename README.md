@@ -79,5 +79,5 @@
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/ShivangDhonde72/Aegis-Vault.git
+https://github.com/ShivangDhonde72/Team-Vault.git
 cd Aegis-Vault
