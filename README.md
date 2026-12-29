@@ -80,4 +80,4 @@
 ### 1. Clone the Repository
 ```bash
 https://github.com/ShivangDhonde72/Team-Vault.git
-cd Aegis-Vault
+cd Team-Vault
